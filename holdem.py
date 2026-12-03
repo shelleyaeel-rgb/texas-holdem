@@ -1,5 +1,8 @@
 """Interactive Chinese console client for single-table and tournament play."""
+import shutil
 import sys
+import unicodedata
+from itertools import zip_longest
 
 from engine import evaluate, rank_name
 from storage import GameAlreadyOpen, data_directory, read_json, single_instance, write_json
@@ -57,6 +60,55 @@ def cards(values):
     return "  ".join(SUITS[c[-1].lower()] + c[:-1].replace("T", "10") for c in values)
 
 
+def cell_width(char):
+    if unicodedata.category(char) in {"Mn", "Me", "Cf"}:
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1
+
+
+def display_width(text):
+    return sum(cell_width(char) for char in text)
+
+
+def wrap_cell(text, width):
+    lines = []
+    start = used = 0
+    for index, char in enumerate(text):
+        size = cell_width(char)
+        if used + size > width:
+            lines.append(text[start:index])
+            start, used = index, 0
+        used += size
+    lines.append(text[start:])
+    return lines
+
+
+def print_row(values, widths, numeric=()):
+    wrapped = [wrap_cell(value, width) for value, width in zip(values, widths)]
+    for line in zip_longest(*wrapped, fillvalue=""):
+        cells = []
+        for column, (text, width) in enumerate(zip(line, widths)):
+            padding = " " * (width - display_width(text))
+            cells.append(padding + text if column in numeric else text + padding)
+        print(("  " + "  ".join(cells)).rstrip())
+
+
+def print_grid(headers, rows, minimums, numeric=()):
+    widths = [max(minimum, *(display_width(value) for value in column))
+              for minimum, column in zip(minimums, zip(headers, *rows))]
+    # Reserve the indentation, inter-column gaps and the console's last cell.
+    budget = shutil.get_terminal_size().columns - 2 * len(headers) - 1
+    while sum(widths) > budget:
+        widest = max(range(len(widths)), key=widths.__getitem__)
+        if widths[widest] <= 2:
+            break
+        widths[widest] -= 1
+    print_row(headers, widths, numeric)
+    print_row(["-" * width for width in widths], widths)
+    for row in rows:
+        print_row(row, widths, numeric)
+
+
 def show_notes(tour, query, names):
     if not query:
         targets = [name for name in names if name != tour.hero]
@@ -92,22 +144,28 @@ def player_input(message, tour, names):
 
 
 def print_table(hand, hero_index):
-    print(f"\n{STREETS[hand.street]}   |   底池 {hand.pot}   |   公共牌  {cards(hand.board) or '尚未发出'}")
+    print(f"\n{STREETS[hand.street]}  |  底池 {hand.pot:,}")
+    print(f"  公共牌    {cards(hand.board) or '尚未发出'}")
+    print(f"  你的底牌  {cards(hand.holes[hero_index])}\n")
+    rows = []
     for i, name in enumerate(hand.names):
-        tags = []
+        positions = []
         if i == hand.button:
-            tags.append("庄")
+            positions.append("庄")
         if i == hand.sb_seat:
-            tags.append("小盲")
+            positions.append("小盲")
         if i == hand.bb_seat:
-            tags.append("大盲")
+            positions.append("大盲")
+        status = "在局"
         if hand.folded[i]:
-            tags.append("弃牌")
+            status = "弃牌"
         elif hand.stacks[i] == 0:
-            tags.append("全下")
-        prefix = "你 · " if i == hero_index else "     "
-        print(f"  {prefix}{name}  {'/'.join(tags)}  |  余 {hand.stacks[i]}  本轮已投 {hand.committed[i]}")
-    print(f"你的底牌  {cards(hand.holes[hero_index])}")
+            status = "全下"
+        player = f"{name} (你)" if i == hero_index else name
+        rows.append((player, "/".join(positions) or "-", f"{hand.stacks[i]:,}",
+                     f"{hand.committed[i]:,}", status))
+    print_grid(("选手", "位置", "剩余筹码", "本轮已投", "状态"), rows,
+               minimums=(12, 7, 8, 8, 4), numeric=(2, 3))
 
 
 def human_action(hand, tour, hero_index):
@@ -117,13 +175,20 @@ def human_action(hand, tour, hero_index):
     minimum, maximum = legal["min_raise_to"], legal["max_raise_to"]
     can_raise = legal["can_raise"]
     print_table(hand, hero)
-    options = ["[1] 弃牌", f"[2] 跟注（再付 {call}）" if call else "[2] 过牌"]
+    options = [("[1] 弃牌", ""),
+               ("[2] 跟注", f"再付 {call:,}") if call else ("[2] 过牌", "")]
     if can_raise and minimum <= maximum:
         title = "加注" if hand.current_bet else "下注"
-        options.append(f"[3] {title}到 {minimum}–{maximum}（再付 {minimum - hand.committed[hero]} 起）")
+        options.append((f"[3] {title}", f"总额 {minimum:,} 至 {maximum:,}，至少再付 {minimum - hand.committed[hero]:,}"))
     if can_raise or (call and call == hand.stacks[hero]):
-        options.append(f"[4] 全下（再付 {hand.stacks[hero]}）")
-    print("   ".join(options))
+        options.append(("[4] 全下", f"再付 {hand.stacks[hero]:,}"))
+    def show_options():
+        detail_width = max(4, shutil.get_terminal_size().columns - 13)
+        for label, detail in options:
+            print_row((label, detail), (8, detail_width))
+
+    print()
+    show_options()
     while True:
         choice = player_input("行动 > ", tour, hand.names)
         if choice == "1":
@@ -138,7 +203,7 @@ def human_action(hand, tour, hero_index):
         if choice == "3" and can_raise and minimum <= maximum:
             value = player_input(f"本轮总额（{minimum}–{maximum}，回车重选） > ", tour, hand.names)
             if not value:
-                print("   ".join(options))
+                show_options()
                 continue
             try:
                 total = int(value)
@@ -152,12 +217,14 @@ def human_action(hand, tour, hero_index):
                     return "raise", total
             else:
                 print(f"总额应在 {minimum} 到 {maximum} 之间。")
-            print("   ".join(options))
+            show_options()
             continue
         print("请输入当前菜单中的编号，或输入“帮助”。")
 
 
 def print_events(hand, offset):
+    name_width = min(max(8, max(map(display_width, hand.names))),
+                     max(4, shutil.get_terminal_size().columns - 21))
     for event in hand.events[offset:]:
         kind = event["kind"]
         if kind == "board":
@@ -168,16 +235,12 @@ def print_events(hand, offset):
         who = hand.names[event["seat"]]
         if kind == "blind":
             blind = "小盲" if event["seat"] == hand.sb_seat else "大盲"
-            detail = f"投入{blind} {event['amount']}"
-        elif kind == "fold":
-            detail = "弃牌"
-        elif kind == "check":
-            detail = "过牌"
-        elif kind == "call":
-            detail = f"跟注 {event['amount']}"
+            action = f"投入{blind}"
         else:
-            detail = f"下注至 {event['total']}"
-        print(f"  {who}  {detail}")
+            action = {"fold": "弃牌", "check": "过牌", "call": "跟注", "raise": "下注至"}[kind]
+        amount = event["total"] if kind == "raise" else event["amount"]
+        chips = f"{amount:,}" if amount else ""
+        print_row((who, action, chips), (name_width, 8, 6), numeric=(2,))
 
 
 def play_visible(hand, names, choose_bot, tour):
@@ -186,20 +249,34 @@ def play_visible(hand, names, choose_bot, tour):
     print(f"你的底牌  {cards(hand.holes[hero])}")
     print_events(hand, 0)
     while not hand.done:
-        action = human_action(hand, tour, hero) if hand.actor == hero else choose_bot()
+        if hand.actor == hero:
+            action = human_action(hand, tour, hero)
+            if action[0] == "fold":
+                remaining = hand.folded.count(False) - 1
+                if remaining > 1:
+                    print(f"\n你已弃牌。桌上还有 {remaining} 人争夺底池，接下来自动模拟他们的行动。")
+                else:
+                    print("\n你已弃牌，桌上只剩一名选手。")
+        else:
+            action = choose_bot()
         offset = len(hand.events)
         hand.act(*action)
         print_events(hand, offset)
 
 
-def print_result(hand):
+def print_result(hand, hero):
     print("\n── 本手结算 ──")
     if hand.showdown:
         print(f"公共牌  {cards(hand.board)}")
+        shown = []
         for i, name in enumerate(hand.names):
             if not hand.folded[i]:
                 score = evaluate(hand.holes[i] + hand.board)
-                print(f"  {name}  {cards(hand.holes[i])}  ·  {rank_name(score)}")
+                shown.append((name, cards(hand.holes[i]), rank_name(score)))
+        print_grid(("选手", "亮出的底牌", "牌型"), shown, minimums=(12, 14, 6))
+    else:
+        winner = hand.names[hand.folded.index(False)]
+        print(f"  其他选手都已弃牌，{winner} 直接收池。")
     side_number = 0
     for pot in hand.pots:
         kind = pot["kind"]
@@ -207,7 +284,22 @@ def print_result(hand):
             side_number += 1
         label = {"main": "主池", "side": f"边池 {side_number}", "return": "未被跟注，退回"}[kind]
         shares = "、".join(f"{hand.names[i]} +{share}" for i, share in zip(pot["winners"], pot["shares"]))
-        print(f"  {label} {pot['amount']}  →  {shares}")
+        print(f"  {label} {pot['amount']:,}  →  {shares}")
+
+    if hand.folded[hand.names.index(hero)]:
+        received = [0] * len(hand.names)
+        for pot in hand.pots:
+            for seat, amount in zip(pot["winners"], pot["shares"]):
+                received[seat] += amount
+        print("\n  本手筹码变动")
+        rows = []
+        for seat, name in enumerate(hand.names):
+            net = received[seat] - hand.invested[seat]
+            player = f"{name} (你)" if name == hero else name
+            rows.append((player, f"{hand.invested[seat]:,}", f"{received[seat]:,}",
+                         f"{net:+,}" if net else "0", f"{hand.stacks[seat]:,}"))
+        print_grid(("选手", "投入", "收回", "净变化", "剩余筹码"), rows,
+                   minimums=(12, 6, 6, 6, 8), numeric=(1, 2, 3, 4))
 
 
 def mode_title(tour):
@@ -243,7 +335,7 @@ def play(tour, path):
         print(f"全场 {before}/{tour.size} 人   盲注 {sb}/{bb}   你的筹码 {tour.stacks[tour.hero]:,}")
         hand = tour.play_wave(lambda h, names, bot: play_visible(h, names, bot, tour))
         checkpoint(path, tour)
-        print_result(hand)
+        print_result(hand, tour.hero)
         print(f"你的筹码 {tour.stacks[tour.hero]:,}   全场剩 {tour.players_left} 人   ·   已存档")
         if tour.finished:
             standings(tour)
@@ -251,9 +343,10 @@ def play(tour, path):
         if stage != tour.stage:
             print(f"晋级{tour.stage}！你将带着 {tour.stacks[tour.hero]:,} 筹码继续比赛。")
         while True:
-            value = player_input("回车发下一手  |  记录 姓名  |  Q 保存离开 > ", tour, hand.names)
-            if not value:
+            value = player_input("回车发下一手（或输入 1）  |  记录 姓名  |  Q 保存离开 > ", tour, hand.names)
+            if value in {"", "1"}:
                 break
+            print("本手已结算。按回车或输入 1 继续比赛。")
 
 
 def load_game(path, hero):
